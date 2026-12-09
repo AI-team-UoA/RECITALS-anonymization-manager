@@ -4,7 +4,10 @@ Token validation for the REST API.
 The API is an OAuth 2.0 resource server for the RECITALS Keycloak.
 
 Settings (environment variables):
-    ANONYMIZATION_MANAGER_OIDC_ISSUER               required, e.g. http://localhost:8080/realms/recitals
+    ANONYMIZATION_MANAGER_AUTH_DISABLED             default: false
+                                                    true: requests are accepted without a token,
+                                                    only for testbeds with synthetic data
+    ANONYMIZATION_MANAGER_OIDC_ISSUER               required unless auth is disabled, e.g. http://localhost:8080/realms/recitals
     ANONYMIZATION_MANAGER_OIDC_JWKS_URL             default: <issuer>/protocol/openid-connect/certs
     ANONYMIZATION_MANAGER_OIDC_AUDIENCE             default: recitals-anonymization-manager
     ANONYMIZATION_MANAGER_REQUIRED_PERMISSION       default: anon.execute
@@ -20,12 +23,16 @@ import jwt
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+AUTH_DISABLED_ENV = "ANONYMIZATION_MANAGER_AUTH_DISABLED"
 ISSUER_ENV = "ANONYMIZATION_MANAGER_OIDC_ISSUER"
 JWKS_URL_ENV = "ANONYMIZATION_MANAGER_OIDC_JWKS_URL"
 AUDIENCE_ENV = "ANONYMIZATION_MANAGER_OIDC_AUDIENCE"
 PERMISSION_ENV = "ANONYMIZATION_MANAGER_REQUIRED_PERMISSION"
 DEFAULT_AUDIENCE = "recitals-anonymization-manager"
 DEFAULT_PERMISSION = "anon.execute"
+
+# The caller of every request when authentication is disabled.
+ANONYMOUS_SUBJECT = "anonymous"
 
 _bearer = HTTPBearer(auto_error=False)
 
@@ -61,14 +68,34 @@ class Caller:
 
 @dataclass(frozen=True)
 class Settings:
-    issuer: str
-    jwks_url: str
+    auth_disabled: bool
+    issuer: str | None # None when authentication is disabled
+    jwks_url: str | None
     audience: str
     permission: str
 
 @lru_cache
 def get_settings() -> Settings:
     """Reads the settings from the environment, once."""
+
+    value = os.getenv(AUTH_DISABLED_ENV, "false").strip().lower()
+    if value not in ("true", "false"):
+        raise AuthConfigurationError(
+            f"{AUTH_DISABLED_ENV} is `{value}`, it must be `true` or `false`"
+        )
+    auth_disabled = value == "true"
+
+    audience = os.getenv(AUDIENCE_ENV, DEFAULT_AUDIENCE)
+    permission = os.getenv(PERMISSION_ENV, DEFAULT_PERMISSION)
+
+    if auth_disabled:
+        return Settings(
+            auth_disabled=True,
+            issuer=None,
+            jwks_url=None,
+            audience=audience,
+            permission=permission,
+        )
 
     issuer = os.getenv(ISSUER_ENV)
     if not issuer:
@@ -79,10 +106,11 @@ def get_settings() -> Settings:
     
     issuer = issuer.rstrip("/")
     return Settings(
+        auth_disabled=False,
         issuer=issuer,
         jwks_url=os.getenv(JWKS_URL_ENV, f"{issuer}/protocol/openid-connect/certs"),
-        audience=os.getenv(AUDIENCE_ENV, DEFAULT_AUDIENCE),
-        permission=os.getenv(PERMISSION_ENV, DEFAULT_PERMISSION),
+        audience=audience,
+        permission=permission,
     )
 
 @lru_cache
@@ -130,10 +158,24 @@ def authenticate(
         permissions=frozenset(scopes | roles)
     )
 
-def require_permission(caller: Caller = Depends(authenticate)) -> Caller:
-    """Allows only callers with permission."""
+def require_permission(
+        credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)
+) -> Caller:
+    """
+    Allows only callers with permission.
 
-    permission = get_settings().permission
+    When authentication is disabled, every request is allowed as the anonymous
+    caller and any token sent is ignored.
+    """
+
+    settings = get_settings()
+    permission = settings.permission
+    if settings.auth_disabled:
+        return Caller(
+            subject=ANONYMOUS_SUBJECT, client=None, permissions=frozenset({permission})
+        )
+
+    caller = authenticate(credentials)
     if permission not in caller.permissions:
         raise AuthError(403, f"Missing required permission `{permission}`.")
 
