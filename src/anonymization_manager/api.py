@@ -44,9 +44,15 @@ async def lifespan(app: FastAPI):
     except AuthConfigurationError as ex:
         logger.critical("Startup aborted: {}", ex)
         raise
-    logger.info(
-        "Accepting tokens from {} for audience {}", settings.issuer, settings.audience
-    )
+    if settings.auth_disabled:
+        logger.warning(
+            "Authentication is disabled, every request is accepted without a token. "
+            "Use only with synthetic data."
+        )
+    else:
+        logger.info(
+            "Accepting tokens from {} for audience {}", settings.issuer, settings.audience
+        )
     yield
 
 app = FastAPI(lifespan=lifespan)
@@ -169,9 +175,10 @@ def health():
     The JVM is started when the module is imported, so if this answers, ARX is loaded.
 
     Returns:
-        dict: {"status": "ok"}
+        dict: {"status": "ok", "auth_disabled": false}, `true` when requests are
+        accepted without a token.
     """
-    return {"status": "ok"}
+    return {"status": "ok", "auth_disabled": get_settings().auth_disabled}
 
 
 @app.post("/anonymize")

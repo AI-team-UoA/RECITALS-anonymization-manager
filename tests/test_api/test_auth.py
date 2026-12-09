@@ -25,6 +25,7 @@ INVALID_BODY = {"k": 0}
 def keycloak(monkeypatch):
     """Configures auth for a fake Keycloak whose public key is KEY's."""
     monkeypatch.setenv(auth.ISSUER_ENV, ISSUER)
+    monkeypatch.delenv(auth.AUTH_DISABLED_ENV, raising=False)
     monkeypatch.delenv(auth.AUDIENCE_ENV, raising=False)
     monkeypatch.delenv(auth.PERMISSION_ENV, raising=False)
     auth.get_settings.cache_clear()
@@ -139,3 +140,57 @@ def test_missing_issuer_fails_startup(monkeypatch) -> None:
 def test_startup_succeeds_with_issuer() -> None:
     with TestClient(app):  # the keycloak fixture sets the issuer
         pass
+
+
+def test_auth_is_enabled_by_default() -> None:
+    assert auth.get_settings().auth_disabled is False
+    assert _post(None).status_code == 401
+
+
+@pytest.fixture
+def auth_disabled(monkeypatch):
+    """Disables authentication, with no issuer configured."""
+    monkeypatch.setenv(auth.AUTH_DISABLED_ENV, "true")
+    monkeypatch.delenv(auth.ISSUER_ENV, raising=False)
+    auth.get_settings.cache_clear()
+
+
+@pytest.mark.usefixtures("auth_disabled")
+class TestAuthDisabled:
+    def test_request_without_token_is_accepted(self) -> None:
+        response = _post(None)
+
+        assert response.status_code == 400
+        assert response.json()["error"] == "ValidationError"
+
+    @pytest.mark.parametrize("token", [_token(key=OTHER_KEY), "not-a-jwt"])
+    def test_token_is_ignored(self, token) -> None:
+        assert _post(token).status_code == 400
+
+    def test_startup_succeeds_without_issuer(self) -> None:
+        with TestClient(app):
+            pass
+
+    def test_caller_is_anonymous(self) -> None:
+        caller = auth.require_permission(None)
+
+        assert caller.subject == auth.ANONYMOUS_SUBJECT
+        assert caller.client is None
+
+
+@pytest.mark.parametrize("value", ["TRUE", " true "])
+def test_auth_disabled_value_is_case_insensitive(monkeypatch, value) -> None:
+    monkeypatch.setenv(auth.AUTH_DISABLED_ENV, value)
+    auth.get_settings.cache_clear()
+
+    assert auth.get_settings().auth_disabled is True
+
+
+@pytest.mark.parametrize("value", ["yes", "1", "disabled", ""])
+def test_invalid_auth_disabled_value_fails_startup(monkeypatch, value) -> None:
+    monkeypatch.setenv(auth.AUTH_DISABLED_ENV, value)
+    auth.get_settings.cache_clear()
+
+    with pytest.raises(auth.AuthConfigurationError, match=auth.AUTH_DISABLED_ENV):
+        with TestClient(app):
+            pass
